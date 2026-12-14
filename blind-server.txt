@@ -1,0 +1,2633 @@
+#!/usr/bin/env node
+'use strict';
+
+/**
+ * BLIND - anonymous one-to-one stranger chat. Single-file build.
+ *
+ * Everything lives in this one file: the HTTP server, a small RFC 6455
+ * WebSocket server written against Node's own net sockets (no dependencies),
+ * the page, its styles and its client script.
+ *
+ *   node blind-server.js              -> http://localhost:3000
+ *   PORT=8080 node blind-server.js
+ *
+ * No accounts, no database, no message storage. Chats live in memory and are
+ * gone when the process restarts or both people leave. The only things written
+ * to disk are an anonymous block list and a report log, keyed by random device
+ * ids, never by names or message content.
+ */
+
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { EventEmitter } = require('node:events');
+
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = process.env.HOST || '0.0.0.0';
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const BLOCK_FILE = path.join(DATA_DIR, 'blocks.json');
+const REPORT_FILE = path.join(DATA_DIR, 'reports.ndjson');
+
+const MAX_MESSAGE_CHARS = 1000;
+const RATE_MAX_MESSAGES = 12; // per window
+const RATE_WINDOW_MS = 10_000;
+const HEARTBEAT_MS = 30_000;
+const MAX_REPORTS_IN_MEMORY = 500;
+const MAX_FRAME_BYTES = 64 * 1024;
+
+const REPORT_REASONS = new Set(['abuse', 'sexual', 'spam', 'doxxing', 'other']);
+
+/* ================================================================== *
+ * The page: HTML + CSS + client script, all inline below
+ * ================================================================== */
+
+const HTML = `<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#08061A">
+<meta name="description" content="BLIND — شات مفتوح مع حد ما تعرفهوش. من غير اسم ولا صورة.">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="BLIND">
+<meta name="mobile-web-app-capable" content="yes">
+<title>BLIND — اتكلم مع حد ما تعرفهوش</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 512 512%22 width=%22512%22 height=%22512%22%3E%0A  %3Cdefs%3E%0A    %3ClinearGradient id=%22bg%22 x1=%220%22 y1=%220%22 x2=%22512%22 y2=%22512%22 gradientUnits=%22userSpaceOnUse%22%3E%0A      %3Cstop stop-color=%22%231A1040%22/%3E%3Cstop offset=%221%22 stop-color=%22%2308061A%22/%3E%0A    %3C/linearGradient%3E%0A    %3ClinearGradient id=%22mint%22 x1=%22120%22 y1=%22150%22 x2=%22330%22 y2=%22360%22 gradientUnits=%22userSpaceOnUse%22%3E%0A      %3Cstop stop-color=%22%236EF7C4%22/%3E%3Cstop offset=%221%22 stop-color=%22%233BC79A%22/%3E%0A    %3C/linearGradient%3E%0A  %3C/defs%3E%0A  %3Crect width=%22512%22 height=%22512%22 rx=%22116%22 fill=%22url%28%23bg%29%22/%3E%0A  %3Cpath d=%22M136 168h136a46 46 0 0 1 46 46v50a46 46 0 0 1-46 46H206l-52 40v-40h-18a46 46 0 0 1-46-46v-50a46 46 0 0 1 46-46Z%22 fill=%22url%28%23mint%29%22/%3E%0A  %3Cpath d=%22M322 214h54a46 46 0 0 1 46 46v44a46 46 0 0 1-46 46h-10v36l-46-36h-44a46 46 0 0 1-46-46v-6%22 fill=%22none%22 stroke=%22%23A78BFA%22 stroke-width=%2220%22 stroke-linejoin=%22round%22/%3E%0A%3C/svg%3E">
+<link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 512 512%22 width=%22512%22 height=%22512%22%3E%0A  %3Cdefs%3E%0A    %3ClinearGradient id=%22bg%22 x1=%220%22 y1=%220%22 x2=%22512%22 y2=%22512%22 gradientUnits=%22userSpaceOnUse%22%3E%0A      %3Cstop stop-color=%22%231A1040%22/%3E%3Cstop offset=%221%22 stop-color=%22%2308061A%22/%3E%0A    %3C/linearGradient%3E%0A    %3ClinearGradient id=%22mint%22 x1=%22120%22 y1=%22150%22 x2=%22330%22 y2=%22360%22 gradientUnits=%22userSpaceOnUse%22%3E%0A      %3Cstop stop-color=%22%236EF7C4%22/%3E%3Cstop offset=%221%22 stop-color=%22%233BC79A%22/%3E%0A    %3C/linearGradient%3E%0A  %3C/defs%3E%0A  %3Crect width=%22512%22 height=%22512%22 rx=%22116%22 fill=%22url%28%23bg%29%22/%3E%0A  %3Cpath d=%22M136 168h136a46 46 0 0 1 46 46v50a46 46 0 0 1-46 46H206l-52 40v-40h-18a46 46 0 0 1-46-46v-50a46 46 0 0 1 46-46Z%22 fill=%22url%28%23mint%29%22/%3E%0A  %3Cpath d=%22M322 214h54a46 46 0 0 1 46 46v44a46 46 0 0 1-46 46h-10v36l-46-36h-44a46 46 0 0 1-46-46v-6%22 fill=%22none%22 stroke=%22%23A78BFA%22 stroke-width=%2220%22 stroke-linejoin=%22round%22/%3E%0A%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@300..900&display=swap" rel="stylesheet">
+<!--BLIND:STYLES-->
+</head>
+<body>
+<div class="app" id="app">
+
+  <!-- ============ 1. Welcome ============ -->
+  <section class="screen screen--welcome" data-screen="welcome" aria-label="البداية">
+    <div class="welcome__top">
+      <div class="mark" aria-hidden="true">
+        <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <rect x="2" y="2" width="60" height="60" rx="19" stroke="url(#g1)" stroke-width="1.5" opacity=".55"/>
+          <path d="M17 21.5h17a6 6 0 0 1 6 6v6a6 6 0 0 1-6 6H25l-6.5 5v-5H17a6 6 0 0 1-6-6v-6a6 6 0 0 1 6-6Z" fill="url(#g2)"/>
+          <path d="M40 27.5h7a6 6 0 0 1 6 6v5.5a6 6 0 0 1-6 6h-1.5v4.6l-6.2-4.6H40a6 6 0 0 1-6-6v-1.2" fill="#0B0B26" stroke="url(#g3)" stroke-width="2.4" stroke-linejoin="round"/>
+          <defs>
+            <linearGradient id="g1" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#6EF7C4"/><stop offset="1" stop-color="#5B2BB5"/>
+            </linearGradient>
+            <linearGradient id="g2" x1="11" y1="21" x2="40" y2="45" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#6EF7C4"/><stop offset="1" stop-color="#3BC79A"/>
+            </linearGradient>
+            <linearGradient id="g3" x1="34" y1="27" x2="53" y2="49" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#A78BFA"/><stop offset="1" stop-color="#6EF7C4"/>
+            </linearGradient>
+          </defs>
+        </svg>
+      </div>
+
+      <h1 class="wordmark">BLIND</h1>
+      <p class="tagline">اتكلم مع حد ما تعرفهوش.<br>شات مفتوح، من غير اسم ولا صورة.</p>
+
+      <p class="live" id="live" hidden>
+        <span class="live__dot" aria-hidden="true"></span>
+        <span id="live-text">بندور على حد دلوقتي</span>
+      </p>
+    </div>
+
+    <div class="welcome__bottom">
+      <p class="fineprint fineprint--top">
+        <svg viewBox="0 0 16 16" aria-hidden="true" class="ico-12"><path d="M8 1.8 3 3.9v3.6c0 3 2.1 5.8 5 6.7 2.9-.9 5-3.7 5-6.7V3.9L8 1.8Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M5.9 7.9 7.4 9.4l3-3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        مش بنحفظ محادثاتكم
+      </p>
+      <button class="btn btn--primary" id="btn-start" type="button">ابدأ شات</button>
+      <p class="fineprint">مفيش وقت محدد، وتقدر تقفل في أي وقت.</p>
+    </div>
+  </section>
+
+  <!-- ============ 2. Waiting ============ -->
+  <section class="screen screen--waiting" data-screen="waiting" aria-label="بندورلك على حد">
+    <div class="waiting__top">
+      <div class="radar" aria-hidden="true">
+        <span class="radar__ring"></span>
+        <span class="radar__ring"></span>
+        <span class="radar__ring"></span>
+        <span class="radar__orb">؟</span>
+      </div>
+
+      <h2 class="h2">بندورلك على حد</h2>
+      <p class="muted">استنى شوية… أول ما نلاقي حد مناسب هنوصلك بيه.</p>
+
+      <p class="pill" id="waiting-count" hidden>
+        <span class="pill__dot" aria-hidden="true"></span>
+        <span id="waiting-count-text"></span>
+      </p>
+    </div>
+
+    <div class="waiting__bottom">
+      <div class="card card--tip">
+        <svg viewBox="0 0 16 16" aria-hidden="true" class="ico-16"><path d="M8 1.8 3 3.9v3.6c0 3 2.1 5.8 5 6.7 2.9-.9 5-3.7 5-6.7V3.9L8 1.8Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M5.9 7.9 7.4 9.4l3-3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <p>متشاركش اسمك الحقيقي ولا رقمك مع حد غريب.</p>
+      </div>
+      <button class="btn btn--ghost" id="btn-cancel" type="button">إلغاء البحث</button>
+    </div>
+  </section>
+
+  <!-- ============ 3. Chat ============ -->
+  <section class="screen screen--chat" data-screen="chat" aria-label="الشات">
+    <header class="chat__header">
+      <div class="chat__who">
+        <span class="avatar" aria-hidden="true">؟</span>
+        <div class="chat__meta">
+          <span class="chat__name">حد غريب</span>
+          <span class="chat__sub"><span class="dot-live" aria-hidden="true"></span>متصل • من غير اسم ولا صورة</span>
+        </div>
+      </div>
+      <div class="chat__actions">
+        <button class="iconbtn iconbtn--safe" id="btn-safety" type="button" aria-label="خيارات الأمان" title="خيارات الأمان" aria-haspopup="dialog">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.2 5 5.8v5.3c0 4.4 2.9 8.3 7 9.5 4.1-1.2 7-5.1 7-9.5V5.8l-7-2.6Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 8.4v3.7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="15.3" r="1" fill="currentColor"/></svg>
+        </button>
+        <button class="iconbtn" id="btn-next" type="button" aria-label="حد تاني" title="حد تاني">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M20 5v6h-6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <button class="iconbtn iconbtn--danger" id="btn-end" type="button" aria-label="إنهاء الشات" title="إنهاء الشات">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <p class="notebar">الشات مفتوح من غير وقت — تقدر تنهي في أي لحظة.</p>
+
+    <div class="messages" id="messages" role="log" aria-live="polite" aria-label="الرسايل"></div>
+
+    <p class="typing" id="typing" hidden><span></span><span></span><span></span> بيكتب…</p>
+
+    <form class="composer" id="composer" autocomplete="off">
+      <input class="composer__input" id="input" type="text" placeholder="اكتب رسالتك…"
+             maxlength="1000" enterkeyhint="send" aria-label="اكتب رسالتك">
+      <button class="composer__send" id="btn-send" type="submit" aria-label="إرسال">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12H5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M11 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </form>
+  </section>
+
+  <!-- ============ 4. Ended ============ -->
+  <section class="screen screen--ended" data-screen="ended" aria-label="الشات خلص">
+    <div class="ended__top">
+      <div class="split" aria-hidden="true">
+        <span class="split__bubble split__bubble--a"></span>
+        <span class="split__bubble split__bubble--b"><i></i><i></i><i></i></span>
+      </div>
+
+      <h2 class="h2">الشات خلص</h2>
+      <p class="muted" id="ended-line">اللي اتقال بينكم راح خلاص، ومحصلش أي تسجيل.</p>
+
+      <p class="pill pill--quiet" id="ended-duration" hidden>
+        <svg viewBox="0 0 16 16" aria-hidden="true" class="ico-14"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 4.6V8l2.3 1.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        <span id="ended-duration-text"></span>
+      </p>
+    </div>
+
+    <div class="ended__bottom">
+      <p class="fineprint fineprint--center">أتمنى تكون كلمت حد يستحق وقتك.</p>
+      <button class="btn btn--primary" id="btn-again" type="button">كلم حد جديد</button>
+      <button class="btn btn--ghost" id="btn-home" type="button">رجوع للرئيسية</button>
+    </div>
+  </section>
+
+  <!-- ============ Safety sheet: report / block ============ -->
+  <div class="sheet-wrap" id="sheet" hidden>
+    <div class="sheet__scrim" data-act="close"></div>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+      <div class="sheet__grab" aria-hidden="true"></div>
+
+      <div class="sheet__step" data-step="menu">
+        <h3 class="sheet__title" id="sheet-title">خيارات الأمان</h3>
+        <p class="sheet__sub">الشخص اللي بتكلمه مجهول. لو في مشكلة، تصرف من هنا.</p>
+
+        <button class="srow" data-act="report-step" type="button">
+          <span class="srow__ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M6 21V4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M6 4.8h9.5l-1.6 3.2 1.6 3.2H6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg>
+          </span>
+          <span class="srow__txt">
+            <b>إبلاغ عن الشخص</b>
+            <i>هيوصلنا بلاغ، والشات هيقفل حالاً.</i>
+          </span>
+        </button>
+
+        <button class="srow srow--danger" data-act="block-step" type="button">
+          <span class="srow__ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M6.4 6.4l11.2 11.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+          </span>
+          <span class="srow__txt">
+            <b>حظر الشخص</b>
+            <i>مش هتتقابلوا تاني، والشات هيقفل.</i>
+          </span>
+        </button>
+
+        <button class="btn btn--ghost" data-act="close" type="button">إلغاء</button>
+      </div>
+
+      <div class="sheet__step" data-step="report">
+        <h3 class="sheet__title">إبلاغ عن الشخص</h3>
+        <p class="sheet__sub">إيه اللي حصل؟</p>
+
+        <div class="reasons" id="reasons">
+          <button class="chip" data-reason="abuse" type="button">كلام مسيء أو تحرش</button>
+          <button class="chip" data-reason="sexual" type="button">محتوى جنسي</button>
+          <button class="chip" data-reason="spam" type="button">سبام أو إعلانات</button>
+          <button class="chip" data-reason="doxxing" type="button">بيحاول يعرف بياناتي</button>
+          <button class="chip" data-reason="other" type="button">حاجة تانية</button>
+        </div>
+
+        <button class="btn btn--danger" id="btn-send-report" type="button" disabled>إرسال البلاغ</button>
+        <button class="btn btn--ghost" data-act="menu" type="button">رجوع</button>
+      </div>
+
+      <div class="sheet__step" data-step="block">
+        <h3 class="sheet__title">تحظر الشخص ده؟</h3>
+        <p class="sheet__sub">مش هتتقابلوا تاني على BLIND، والشات هيقفل حالاً.</p>
+        <button class="btn btn--danger" id="btn-confirm-block" type="button">احظر</button>
+        <button class="btn btn--ghost" data-act="menu" type="button">رجوع</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</div>
+
+<!--BLIND:CLIENT-->
+</body>
+</html>
+`;
+
+const CSS = `/* =========================================================
+   BLIND — mobile-first, RTL, deep navy→purple + mint accent
+   ========================================================= */
+
+:root {
+  --bg-deep: #06060f;
+  --bg-navy: #0b0b26;
+  --purple: #3a1d7a;
+  --purple-bright: #5b2bb5;
+  --violet: #a78bfa;
+  --mint: #4be3ae;
+  --mint-bright: #6ef7c4;
+  --mint-deep: #3bc79a;
+  --ink: #f5f7ff;
+  --ink-soft: #c7cbe8;
+  --muted: #a5aacb;
+  --glass: rgba(255, 255, 255, 0.055);
+  --glass-line: rgba(255, 255, 255, 0.09);
+
+  --radius-lg: 26px;
+  --radius-md: 18px;
+  --radius-sm: 14px;
+
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+
+  --font: "Cairo", "Noto Sans Arabic", "Segoe UI", Tahoma, system-ui, -apple-system, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+}
+
+body {
+  font-family: var(--font);
+  color: var(--ink);
+  background: var(--bg-deep);
+  overflow: hidden;
+  overscroll-behavior: none;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* Layered background: purple glow top-right, mint breath bottom-left */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -2;
+  background:
+    radial-gradient(120% 78% at 84% -14%, rgba(91, 43, 181, 0.62) 0%, rgba(91, 43, 181, 0) 58%),
+    radial-gradient(85% 52% at 4% 106%, rgba(75, 227, 174, 0.17) 0%, rgba(75, 227, 174, 0) 62%),
+    radial-gradient(70% 45% at 50% 40%, rgba(58, 29, 122, 0.35) 0%, rgba(58, 29, 122, 0) 70%),
+    linear-gradient(180deg, #0b0b26 0%, #08061a 55%, #06060f 100%);
+}
+
+/* Fine grain so the gradients never band on a phone screen */
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  opacity: 0.035;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='120'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2'/></filter><rect width='120' height='120' filter='url(%23n)'/></svg>");
+}
+
+/* ---------------------------------------------------------
+   App shell
+   --------------------------------------------------------- */
+
+.app {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 480px;
+  margin-inline: auto;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+}
+
+.screen {
+  display: none;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  padding: calc(var(--safe-top) + 16px) 22px calc(var(--safe-bottom) + 20px);
+}
+
+.screen.is-active {
+  display: flex;
+  animation: rise 0.34s cubic-bezier(0.22, 0.9, 0.3, 1);
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ---------------------------------------------------------
+   Shared bits
+   --------------------------------------------------------- */
+
+.h2 {
+  margin: 0;
+  font-size: 25px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.muted {
+  margin: 0;
+  font-size: 14.5px;
+  line-height: 1.8;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.fineprint {
+  margin: 0;
+  font-size: 12.5px;
+  color: #8f94b8;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.fineprint--center {
+  text-align: center;
+  font-size: 13.5px;
+  color: var(--ink-soft);
+  margin-bottom: 4px;
+}
+
+.ico-12 {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+.ico-14 {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.ico-16 {
+  width: 17px;
+  height: 17px;
+  flex: none;
+}
+
+.btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 56px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: var(--radius-md);
+  font-family: inherit;
+  font-size: 16.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: transform 0.12s ease, filter 0.18s ease, background 0.18s ease;
+  touch-action: manipulation;
+}
+
+.btn:active {
+  transform: scale(0.985);
+}
+
+.btn--primary {
+  background: linear-gradient(135deg, var(--mint-bright) 0%, var(--mint) 52%, var(--mint-deep) 100%);
+  color: #04231b;
+  box-shadow: 0 10px 30px -10px rgba(75, 227, 174, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+}
+
+.btn--ghost {
+  background: var(--glass);
+  color: var(--ink-soft);
+  border: 1px solid var(--glass-line);
+  min-height: 52px;
+  font-weight: 600;
+}
+
+.btn--ghost:active {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--glass);
+  border: 1px solid var(--glass-line);
+  color: var(--ink-soft);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.pill__dot,
+.live__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--mint-bright);
+  box-shadow: 0 0 0 0 rgba(110, 247, 196, 0.55);
+  animation: beat 2.2s ease-out infinite;
+  flex: none;
+}
+
+@keyframes beat {
+  0% {
+    box-shadow: 0 0 0 0 rgba(110, 247, 196, 0.5);
+  }
+  70% {
+    box-shadow: 0 0 0 9px rgba(110, 247, 196, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(110, 247, 196, 0);
+  }
+}
+
+.card {
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  background: var(--glass);
+  border: 1px solid var(--glass-line);
+}
+
+.card--tip {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.card--tip p {
+  margin: 0;
+}
+
+.card--tip svg {
+  color: var(--mint);
+  margin-top: 2px;
+}
+
+/* ---------------------------------------------------------
+   1. Welcome
+   --------------------------------------------------------- */
+
+.screen--welcome {
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.welcome__top {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  text-align: center;
+  padding-top: 6px;
+}
+
+.mark {
+  width: 82px;
+  height: 82px;
+  border-radius: 24px;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(150deg, rgba(110, 247, 196, 0.12), rgba(91, 43, 181, 0.24));
+  box-shadow: 0 20px 60px -24px rgba(110, 247, 196, 0.5), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+}
+
+.mark svg {
+  width: 82px;
+  height: 82px;
+}
+
+.wordmark {
+  margin: 4px 0 0;
+  font-family: "Cairo", system-ui, sans-serif;
+  font-size: 40px;
+  font-weight: 900;
+  letter-spacing: 0.3em;
+  padding-left: 0.3em;
+  line-height: 1;
+  direction: ltr;
+  unicode-bidi: isolate;
+  background: linear-gradient(180deg, #ffffff 0%, #cfd4f5 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.tagline {
+  margin: 0;
+  max-width: 19em;
+  font-size: 15.5px;
+  line-height: 1.85;
+  color: var(--ink-soft);
+  font-weight: 500;
+}
+
+.live {
+  margin: 6px 0 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(110, 247, 196, 0.08);
+  border: 1px solid rgba(110, 247, 196, 0.18);
+  color: #9ff3d2;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.live[hidden],
+.pill[hidden] {
+  display: none;
+}
+
+.welcome__bottom {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.fineprint--top {
+  margin-bottom: 2px;
+}
+
+/* ---------------------------------------------------------
+   2. Waiting
+   --------------------------------------------------------- */
+
+.screen--waiting {
+  justify-content: space-between;
+  gap: 22px;
+}
+
+.waiting__top {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  text-align: center;
+}
+
+.radar {
+  position: relative;
+  width: min(58vw, 230px);
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+  margin-bottom: 6px;
+}
+
+.radar__ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(110, 247, 196, 0.22);
+  animation: radar 3.4s ease-out infinite;
+}
+
+.radar__ring:nth-child(2) {
+  animation-delay: 1.1s;
+}
+.radar__ring:nth-child(3) {
+  animation-delay: 2.2s;
+}
+
+@keyframes radar {
+  0% {
+    transform: scale(0.42);
+    opacity: 0;
+  }
+  22% {
+    opacity: 0.85;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 0;
+  }
+}
+
+.radar__orb {
+  position: relative;
+  width: 84px;
+  height: 84px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 34px;
+  font-weight: 700;
+  color: #e9ecff;
+  background: radial-gradient(120% 120% at 30% 20%, #6a3fd0 0%, #2a1b54 62%, #150f33 100%);
+  box-shadow: 0 18px 50px -18px rgba(120, 80, 230, 0.9), inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+}
+
+.radar__orb::after {
+  content: "";
+  position: absolute;
+  inset: -10px;
+  border-radius: 50%;
+  border: 1px solid rgba(110, 247, 196, 0.3);
+  animation: breathe 3s ease-in-out infinite;
+}
+
+@keyframes breathe {
+  0%,
+  100% {
+    transform: scale(0.94);
+    opacity: 0.35;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 0.9;
+  }
+}
+
+.waiting__bottom {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* ---------------------------------------------------------
+   3. Chat
+   --------------------------------------------------------- */
+
+.screen--chat {
+  padding: 0;
+  gap: 0;
+}
+
+.chat__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: calc(var(--safe-top) + 12px) 16px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(8, 6, 26, 0.72);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  flex: none;
+}
+
+.chat__who {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.avatar {
+  width: 40px;
+  height: 40px;
+  flex: none;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 17px;
+  font-weight: 700;
+  color: #dfe3ff;
+  background: radial-gradient(120% 120% at 30% 20%, #5c37bd 0%, #2a1b54 70%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+}
+
+.chat__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.chat__name {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.chat__sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dot-live {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mint);
+  flex: none;
+}
+
+.chat__actions {
+  display: flex;
+  gap: 8px;
+  flex: none;
+}
+
+.iconbtn {
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  border: 1px solid var(--glass-line);
+  background: var(--glass);
+  color: var(--ink-soft);
+  cursor: pointer;
+  padding: 0;
+  transition: background 0.15s ease, transform 0.12s ease;
+}
+
+.iconbtn svg {
+  width: 19px;
+  height: 19px;
+}
+
+.iconbtn:active {
+  transform: scale(0.94);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.iconbtn--danger {
+  color: #ffb4b4;
+  border-color: rgba(255, 120, 120, 0.22);
+  background: rgba(255, 90, 90, 0.09);
+}
+
+.notebar {
+  margin: 10px 14px 0;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: rgba(110, 247, 196, 0.07);
+  border: 1px solid rgba(110, 247, 196, 0.16);
+  color: #9ff3d2;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: center;
+  flex: none;
+}
+
+.messages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px 14px 8px;
+  scrollbar-width: none;
+}
+
+.messages::-webkit-scrollbar {
+  display: none;
+}
+
+.messages::before {
+  content: "";
+  margin-block-start: auto;
+}
+
+.msg {
+  margin: 0;
+  max-width: 78%;
+  padding: 10px 14px;
+  font-size: 15px;
+  line-height: 1.6;
+  font-weight: 500;
+  border-radius: 20px;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  animation: pop 0.18s ease-out;
+}
+
+@keyframes pop {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* RTL: own messages sit on the right (cross-axis start) */
+.msg--mine {
+  align-self: flex-start;
+  background: linear-gradient(135deg, #6ef7c4 0%, #45dcac 100%);
+  color: #04231b;
+  border-end-start-radius: 6px;
+  font-weight: 600;
+}
+
+.msg--them {
+  align-self: flex-end;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  color: #eef0fc;
+  border-end-end-radius: 6px;
+}
+
+.msg--system {
+  align-self: center;
+  max-width: 90%;
+  text-align: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #8f94b8;
+  background: rgba(255, 255, 255, 0.04);
+  border-radius: 999px;
+  padding: 6px 12px;
+}
+
+.typing {
+  flex: none;
+  margin: 0;
+  padding: 0 20px 6px;
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.typing[hidden] {
+  display: none;
+}
+
+.typing span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--mint);
+  opacity: 0.5;
+  animation: blink 1.3s ease-in-out infinite;
+}
+
+.typing span:nth-child(2) {
+  animation-delay: 0.18s;
+}
+.typing span:nth-child(3) {
+  animation-delay: 0.36s;
+}
+
+@keyframes blink {
+  0%,
+  100% {
+    opacity: 0.25;
+    transform: translateY(0);
+  }
+  50% {
+    opacity: 1;
+    transform: translateY(-2px);
+  }
+}
+
+.composer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px calc(var(--safe-bottom) + 12px);
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(8, 6, 26, 0.8);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.composer__input {
+  flex: 1;
+  min-width: 0;
+  height: 48px;
+  padding: 0 18px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-line);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 15.5px;
+  font-weight: 500;
+  outline: none;
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+
+.composer__input::placeholder {
+  color: #7f84a8;
+}
+
+.composer__input:focus {
+  border-color: rgba(110, 247, 196, 0.4);
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.composer__send {
+  width: 48px;
+  height: 48px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: linear-gradient(135deg, var(--mint-bright), var(--mint-deep));
+  color: #04231b;
+  cursor: pointer;
+  box-shadow: 0 8px 22px -8px rgba(75, 227, 174, 0.7);
+  transition: transform 0.12s ease, opacity 0.15s ease;
+}
+
+.composer__send svg {
+  width: 22px;
+  height: 22px;
+}
+
+.composer__send:active {
+  transform: scale(0.92);
+}
+
+.composer__send:disabled {
+  opacity: 0.4;
+  box-shadow: none;
+}
+
+/* ---------------------------------------------------------
+   4. Ended
+   --------------------------------------------------------- */
+
+.screen--ended {
+  justify-content: space-between;
+  gap: 22px;
+}
+
+.ended__top {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  text-align: center;
+}
+
+.split {
+  position: relative;
+  width: 170px;
+  height: 96px;
+  margin-bottom: 4px;
+}
+
+.split__bubble {
+  position: absolute;
+  top: 50%;
+  width: 64px;
+  height: 46px;
+  border-radius: 16px;
+}
+
+.split__bubble--a {
+  right: 10px;
+  background: linear-gradient(135deg, rgba(110, 247, 196, 0.85), rgba(69, 220, 172, 0.5));
+  transform: translateY(-50%) translateX(-6px) rotate(-6deg);
+  border-end-start-radius: 6px;
+  animation: driftA 4.5s ease-in-out infinite;
+}
+
+.split__bubble--b {
+  left: 6px;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  transform: translateY(-50%) translateX(6px) rotate(6deg);
+  border-end-end-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  animation: driftB 4.5s ease-in-out infinite;
+}
+
+.split__bubble--b i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.45);
+  animation: blink 2.4s ease-in-out infinite;
+}
+
+.split__bubble--b i:nth-child(2) {
+  animation-delay: 0.2s;
+}
+.split__bubble--b i:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+@keyframes driftA {
+  0%,
+  100% {
+    transform: translateY(-50%) translateX(-6px) rotate(-6deg);
+  }
+  50% {
+    transform: translateY(-56%) translateX(-12px) rotate(-8deg);
+  }
+}
+
+@keyframes driftB {
+  0%,
+  100% {
+    transform: translateY(-50%) translateX(6px) rotate(6deg);
+  }
+  50% {
+    transform: translateY(-44%) translateX(12px) rotate(8deg);
+  }
+}
+
+.pill--quiet {
+  color: var(--muted);
+}
+
+.ended__bottom {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+
+/* ---------------------------------------------------------
+   Safety sheet (report / block)
+   --------------------------------------------------------- */
+
+.iconbtn--safe {
+  color: #9ff3d2;
+  border-color: rgba(110, 247, 196, 0.22);
+  background: rgba(110, 247, 196, 0.08);
+}
+
+.btn--danger {
+  background: rgba(255, 90, 90, 0.14);
+  border: 1px solid rgba(255, 120, 120, 0.32);
+  color: #ffb9b9;
+  min-height: 52px;
+}
+
+.btn--danger:active {
+  background: rgba(255, 90, 90, 0.22);
+}
+
+.btn--danger:disabled {
+  opacity: 0.4;
+}
+
+.sheet-wrap {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.sheet-wrap[hidden] {
+  display: none;
+}
+
+.sheet__scrim {
+  position: absolute;
+  inset: 0;
+  background: rgba(4, 3, 12, 0.62);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  animation: fadeIn 0.2s ease;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.sheet {
+  position: relative;
+  width: 100%;
+  max-width: 480px;
+  margin-inline: auto;
+  padding: 6px 20px calc(var(--safe-bottom) + 18px);
+  border-radius: 26px 26px 0 0;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 0;
+  background: linear-gradient(180deg, #161138 0%, #0c0922 100%);
+  box-shadow: 0 -20px 60px -20px rgba(0, 0, 0, 0.9);
+  animation: sheetUp 0.28s cubic-bezier(0.22, 0.9, 0.3, 1);
+}
+
+@keyframes sheetUp {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: none;
+  }
+}
+
+.sheet__grab {
+  width: 40px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+  margin: 10px auto 16px;
+}
+
+.sheet__step {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sheet__step.is-on {
+  display: flex;
+}
+
+.sheet__title {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 800;
+  color: var(--ink);
+}
+
+.sheet__sub {
+  margin: 0 0 4px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.srow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 13px 14px;
+  border-radius: 16px;
+  border: 1px solid var(--glass-line);
+  background: var(--glass);
+  color: var(--ink);
+  font-family: inherit;
+  text-align: start;
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.12s ease;
+}
+
+.srow:active {
+  transform: scale(0.99);
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.srow__ico {
+  width: 38px;
+  height: 38px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  background: rgba(110, 247, 196, 0.1);
+  color: var(--mint);
+}
+
+.srow__ico svg {
+  width: 19px;
+  height: 19px;
+}
+
+.srow__txt {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.srow__txt b {
+  font-size: 14.5px;
+  font-weight: 700;
+}
+
+.srow__txt i {
+  font-style: normal;
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.srow--danger {
+  border-color: rgba(255, 120, 120, 0.22);
+  background: rgba(255, 90, 90, 0.07);
+}
+
+.srow--danger .srow__ico {
+  background: rgba(255, 90, 90, 0.14);
+  color: #ff9d9d;
+}
+
+.srow--danger .srow__txt b {
+  color: #ffc0c0;
+}
+
+.reasons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.chip {
+  padding: 10px 15px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-line);
+  background: var(--glass);
+  color: var(--ink-soft);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.chip.is-on {
+  color: #9ff3d2;
+  border-color: rgba(110, 247, 196, 0.45);
+  background: rgba(110, 247, 196, 0.12);
+}
+
+/* ---------------------------------------------------------
+   Toast
+   --------------------------------------------------------- */
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(var(--safe-bottom) + 84px);
+  transform: translateX(-50%);
+  z-index: 20;
+  max-width: min(88vw, 380px);
+  padding: 11px 18px;
+  border-radius: 999px;
+  background: rgba(20, 16, 44, 0.94);
+  border: 1px solid var(--glass-line);
+  color: var(--ink-soft);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
+  box-shadow: 0 16px 40px -16px rgba(0, 0, 0, 0.9);
+  animation: rise 0.22s ease;
+}
+
+.toast[hidden] {
+  display: none;
+}
+
+/* ---------------------------------------------------------
+   Larger phones / small tablets
+   --------------------------------------------------------- */
+
+@media (min-height: 780px) {
+  .mark {
+    width: 92px;
+    height: 92px;
+  }
+  .mark svg {
+    width: 92px;
+    height: 92px;
+  }
+  .wordmark {
+    font-size: 44px;
+  }
+  .tagline {
+    font-size: 16.5px;
+  }
+  .radar {
+    width: min(62vw, 260px);
+  }
+  .radar__orb {
+    width: 96px;
+    height: 96px;
+    font-size: 38px;
+  }
+}
+
+@media (min-width: 520px) {
+  .app {
+    height: min(100dvh, 900px);
+    margin-block: auto;
+    border-inline: 1px solid rgba(255, 255, 255, 0.05);
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}
+`;
+
+const CLIENT_JS = `/* BLIND — client. Plain browser JS, no build step. */
+(function () {
+  'use strict';
+
+  /* ---------- tiny helpers ---------- */
+
+  var AR_DIGITS = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
+
+  function ar(value) {
+    return String(value).replace(/\d/g, function (d) {
+      return AR_DIGITS[Number(d)];
+    });
+  }
+
+  function clockTime(ms) {
+    var d = new Date(ms);
+    var h = d.getHours();
+    var m = d.getMinutes();
+    var suffix = h < 12 ? 'ص' : 'م';
+    var h12 = h % 12 || 12;
+    return ar(h12 + ':' + (m < 10 ? '0' + m : m)) + ' ' + suffix;
+  }
+
+  function minutesBetween(startMs, endMs) {
+    return Math.max(0, Math.round((endMs - startMs) / 60000));
+  }
+
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  var DEVICE_KEY = 'blind_device_id';
+  var memoryId = null;
+
+  function randomId() {
+    var bytes = new Uint8Array(16);
+    if (window.crypto && window.crypto.getRandomValues) {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (var i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    var out = '';
+    for (var j = 0; j < bytes.length; j++) out += ('0' + bytes[j].toString(16)).slice(-2);
+    return out;
+  }
+
+  /* Stable anonymous id for this browser. No name, no account: it exists so a
+     block can remember who to keep away from you. */
+  function deviceId() {
+    try {
+      var saved = localStorage.getItem(DEVICE_KEY);
+      if (saved && /^[A-Za-z0-9_-]{8,64}$/.test(saved)) return saved;
+      var fresh = randomId();
+      localStorage.setItem(DEVICE_KEY, fresh);
+      return fresh;
+    } catch (err) {
+      if (!memoryId) memoryId = randomId();
+      return memoryId;
+    }
+  }
+
+  /* ---------- element refs ---------- */
+
+  var screens = {};
+  Array.prototype.forEach.call(document.querySelectorAll('[data-screen]'), function (el) {
+    screens[el.dataset.screen] = el;
+  });
+
+  var els = {
+    live: $('live'),
+    liveText: $('live-text'),
+    start: $('btn-start'),
+    cancel: $('btn-cancel'),
+    next: $('btn-next'),
+    end: $('btn-end'),
+    again: $('btn-again'),
+    home: $('btn-home'),
+    messages: $('messages'),
+    composer: $('composer'),
+    input: $('input'),
+    send: $('btn-send'),
+    typing: $('typing'),
+    waitingCount: $('waiting-count'),
+    waitingCountText: $('waiting-count-text'),
+    endedLine: $('ended-line'),
+    endedDuration: $('ended-duration'),
+    endedDurationText: $('ended-duration-text'),
+    toast: $('toast'),
+    safety: $('btn-safety'),
+    sheet: $('sheet'),
+    reasons: $('reasons'),
+    sendReport: $('btn-send-report'),
+    confirmBlock: $('btn-confirm-block'),
+  };
+
+  /* ---------- state ---------- */
+
+  var state = {
+    screen: null,
+    ws: null,
+    open: false,
+    waiting: 0,
+    roomStartedAt: 0,
+    endedReason: 'self',
+    typingTimer: null,
+    lastTypingSent: 0,
+    retry: 0,
+    retryTimer: null,
+    toastTimer: null,
+    intentionalClose: false,
+    deviceId: null,
+    reportReason: null,
+  };
+
+  /* ---------- screens ---------- */
+
+  function show(name) {
+    if (state.screen === name) return;
+    Object.keys(screens).forEach(function (key) {
+      screens[key].classList.toggle('is-active', key === name);
+    });
+    state.screen = name;
+    document.body.dataset.screen = name;
+    if (name !== 'chat') closeSheet();
+  }
+
+  function toast(text, ms) {
+    els.toast.textContent = text;
+    els.toast.hidden = false;
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(function () {
+      els.toast.hidden = true;
+    }, ms || 3200);
+  }
+
+  /* ---------- waiting counter copy ---------- */
+
+  function renderWaitingCount() {
+    var n = state.waiting;
+    if (!n) {
+      els.live.hidden = true;
+      els.waitingCount.hidden = true;
+      return;
+    }
+    var label = n === 1 ? 'حد واحد بيدور دلوقتي' : ar(n) + ' حد بيدوروا دلوقتي';
+    els.liveText.textContent = label;
+    els.live.hidden = false;
+
+    els.waitingCountText.textContent =
+      n <= 1 ? 'انت أول واحد في الدور' : ar(n - 1) + ' حد بيستنوا زيك';
+    els.waitingCount.hidden = false;
+  }
+
+  /* ---------- messages ---------- */
+
+  function scrollToBottom() {
+    requestAnimationFrame(function () {
+      els.messages.scrollTop = els.messages.scrollHeight;
+    });
+  }
+
+  function addMessage(text, kind) {
+    var el = document.createElement('p');
+    el.className = 'msg msg--' + kind;
+    el.textContent = text;
+    els.messages.appendChild(el);
+    scrollToBottom();
+    return el;
+  }
+
+  function clearMessages() {
+    els.messages.textContent = '';
+  }
+
+  function hideTyping() {
+    els.typing.hidden = true;
+    clearTimeout(state.typingTimer);
+  }
+
+  function showTyping() {
+    els.typing.hidden = false;
+    scrollToBottom();
+    clearTimeout(state.typingTimer);
+    state.typingTimer = setTimeout(hideTyping, 2600);
+  }
+
+  /* ---------- connection ---------- */
+
+  function connect() {
+    var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    var ws;
+    try {
+      ws = new WebSocket(
+        proto + '//' + location.host + '/ws?d=' + encodeURIComponent(state.deviceId)
+      );
+    } catch (err) {
+      scheduleReconnect();
+      return;
+    }
+    state.ws = ws;
+
+    ws.addEventListener('open', function () {
+      state.open = true;
+      state.retry = 0;
+      // If the user was waiting when the socket dropped, put them back in line.
+      if (state.screen === 'waiting') ws.send(JSON.stringify({ type: 'queue' }));
+    });
+
+    ws.addEventListener('message', function (event) {
+      var msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch (err) {
+        return;
+      }
+      handle(msg);
+    });
+
+    ws.addEventListener('close', function () {
+      state.open = false;
+      state.ws = null;
+      hideTyping();
+      if (state.intentionalClose) return;
+
+      if (state.screen === 'chat') {
+        showEnded('lost');
+      } else if (state.screen === 'waiting') {
+        show('welcome');
+        toast('الاتصال قطع. جرّب تاني.');
+      }
+      scheduleReconnect();
+    });
+
+    ws.addEventListener('error', function () {
+      /* close handler does the work */
+    });
+  }
+
+  function scheduleReconnect() {
+    if (state.retryTimer) return;
+    if (state.retry >= 6) return;
+    var delay = Math.min(8000, 700 * Math.pow(1.6, state.retry));
+    state.retry += 1;
+    state.retryTimer = setTimeout(function () {
+      state.retryTimer = null;
+      connect();
+    }, delay);
+  }
+
+  function sendWs(payload) {
+    if (!state.ws || !state.open) return false;
+    state.ws.send(JSON.stringify(payload));
+    return true;
+  }
+
+  /* ---------- server messages ---------- */
+
+  function handle(msg) {
+    switch (msg.type) {
+      case 'stats':
+        state.waiting = Number(msg.waiting) || 0;
+        renderWaitingCount();
+        break;
+
+      case 'queued':
+        state.waiting = Number(msg.waiting) || 0;
+        renderWaitingCount();
+        show('waiting');
+        break;
+
+      case 'idle':
+        show('welcome');
+        break;
+
+      case 'matched':
+        state.roomStartedAt = Number(msg.startedAt) || Date.now();
+        clearMessages();
+        hideTyping();
+        addMessage('بدأتوا الشات ' + clockTime(state.roomStartedAt) + ' — مفيش وقت محدد', 'system');
+        show('chat');
+        if (navigator.vibrate) {
+          try {
+            navigator.vibrate(24);
+          } catch (err) {}
+        }
+        break;
+
+      case 'msg':
+        hideTyping();
+        addMessage(String(msg.text || ''), 'them');
+        break;
+
+      case 'typing':
+        if (state.screen === 'chat') showTyping();
+        break;
+
+      case 'peer-left':
+        showEnded(msg.reason || 'left');
+        break;
+
+      case 'ended':
+        showEnded('self');
+        break;
+
+      case 'reported':
+        closeSheet();
+        showEnded('reported');
+        break;
+
+      case 'blocked':
+        closeSheet();
+        showEnded(msg.recorded === false ? 'blocked-same' : 'blocked');
+        break;
+
+      case 'notice':
+        if (msg.code === 'slow-down') toast('استنى شوية بين الرسايل.');
+        break;
+
+      default:
+        break;
+    }
+  }
+
+  /* ---------- safety sheet ---------- */
+
+  function setSheetStep(step) {
+    Array.prototype.forEach.call(document.querySelectorAll('.sheet__step'), function (el) {
+      el.classList.toggle('is-on', el.dataset.step === step);
+    });
+    if (step === 'report') {
+      state.reportReason = null;
+      els.sendReport.disabled = true;
+      Array.prototype.forEach.call(document.querySelectorAll('.chip'), function (c) {
+        c.classList.remove('is-on');
+      });
+    }
+  }
+
+  function openSheet(step) {
+    els.sheet.hidden = false;
+    setSheetStep(step || 'menu');
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  }
+
+  function closeSheet() {
+    els.sheet.hidden = true;
+  }
+
+  els.safety.addEventListener('click', function () {
+    openSheet('menu');
+  });
+
+  els.sheet.addEventListener('click', function (event) {
+    var target = event.target.closest('[data-act], .chip');
+    if (!target) return;
+
+    if (target.classList.contains('chip')) {
+      state.reportReason = target.dataset.reason;
+      Array.prototype.forEach.call(document.querySelectorAll('.chip'), function (c) {
+        c.classList.toggle('is-on', c === target);
+      });
+      els.sendReport.disabled = false;
+      return;
+    }
+
+    var act = target.dataset.act;
+    if (act === 'close') closeSheet();
+    else if (act === 'menu') setSheetStep('menu');
+    else if (act === 'report-step') setSheetStep('report');
+    else if (act === 'block-step') setSheetStep('block');
+  });
+
+  els.sendReport.addEventListener('click', function () {
+    if (!state.reportReason) return;
+    if (!state.open) {
+      toast('مفيش اتصال. جرّب تاني بعد شوية.');
+      return;
+    }
+    sendWs({ type: 'report', reason: state.reportReason });
+    els.sendReport.disabled = true;
+  });
+
+  els.confirmBlock.addEventListener('click', function () {
+    if (!state.open) {
+      toast('مفيش اتصال. جرّب تاني بعد شوية.');
+      return;
+    }
+    sendWs({ type: 'block' });
+    els.confirmBlock.disabled = true;
+  });
+
+  /* ---------- ended screen ---------- */
+
+  function showEnded(reason) {
+    state.endedReason = reason;
+    hideTyping();
+
+    var lines = {
+      self: 'اللي اتقال بينكم راح خلاص، ومحصلش أي تسجيل.',
+      end: 'الطرف التاني قفل الشات. اللي اتقال بينكم راح خلاص.',
+      left: 'الطرف التاني خرج من الشات. اللي اتقال بينكم راح خلاص.',
+      next: 'الطرف التاني فضّل يكلم حد تاني. اللي اتقال بينكم راح خلاص.',
+      lost: 'الاتصال قطع، فالشات قفل. اللي اتقال بينكم راح خلاص.',
+      reported: 'البلاغ وصل، والشات قفل. شكراً إنك قلت لنا.',
+      blocked: 'حظرت الشخص ده، ومش هتتقابلوا تاني.',
+      'blocked-same': 'الشات قفل. الحظر بيشتغل بين جهازين مختلفين.',
+    };
+    els.endedLine.textContent = lines[reason] || lines.self;
+
+    var mins = state.roomStartedAt ? minutesBetween(state.roomStartedAt, Date.now()) : 0;
+    if (mins >= 1) {
+      els.endedDurationText.textContent = 'قعدتوا ' + ar(mins) + ' دقيقة';
+      els.endedDuration.hidden = false;
+    } else if (state.roomStartedAt) {
+      els.endedDurationText.textContent = 'قعدتوا أقل من دقيقة';
+      els.endedDuration.hidden = false;
+    } else {
+      els.endedDuration.hidden = true;
+    }
+
+    show('ended');
+  }
+
+  /* ---------- user actions ---------- */
+
+  els.start.addEventListener('click', function () {
+    if (!state.ws) connect();
+    clearMessages();
+    if (!sendWs({ type: 'queue' })) {
+      // Socket still warming up: ask again as soon as it opens.
+      show('waiting');
+      var waitForOpen = setInterval(function () {
+        if (state.open) {
+          clearInterval(waitForOpen);
+          sendWs({ type: 'queue' });
+        }
+      }, 200);
+      setTimeout(function () {
+        clearInterval(waitForOpen);
+      }, 6000);
+      return;
+    }
+    show('waiting');
+  });
+
+  els.cancel.addEventListener('click', function () {
+    sendWs({ type: 'cancel' });
+    show('welcome');
+  });
+
+  els.next.addEventListener('click', function () {
+    state.roomStartedAt = 0;
+    sendWs({ type: 'next' });
+    clearMessages();
+    show('waiting');
+  });
+
+  els.end.addEventListener('click', function () {
+    sendWs({ type: 'end' });
+    showEnded('self');
+  });
+
+  els.again.addEventListener('click', function () {
+    state.roomStartedAt = 0;
+    clearMessages();
+    sendWs({ type: 'queue' });
+    show('waiting');
+  });
+
+  els.home.addEventListener('click', function () {
+    state.roomStartedAt = 0;
+    clearMessages();
+    show('welcome');
+  });
+
+  els.composer.addEventListener('submit', function (event) {
+    event.preventDefault();
+    var text = els.input.value.trim();
+    if (!text) return;
+    if (!state.open) {
+      toast('مفيش اتصال. استنى ثانية وجرب.');
+      return;
+    }
+    addMessage(text, 'mine');
+    sendWs({ type: 'msg', text: text });
+    els.input.value = '';
+    els.input.focus();
+  });
+
+  els.input.addEventListener('input', function () {
+    var now = Date.now();
+    if (now - state.lastTypingSent < 2200) return;
+    state.lastTypingSent = now;
+    sendWs({ type: 'typing' });
+  });
+
+  // Keep the newest message visible when the phone keyboard opens.
+  els.input.addEventListener('focus', function () {
+    setTimeout(scrollToBottom, 260);
+  });
+
+  window.addEventListener('online', function () {
+    if (!state.ws) connect();
+  });
+
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && !state.ws) connect();
+  });
+
+  /* ---------- boot ---------- */
+
+  state.deviceId = deviceId();
+  connect();
+  show('welcome');
+})();
+`;
+
+const PAGE = HTML.replace('<!--BLIND:STYLES-->', '<style>' + CSS + '</style>').replace(
+  '<!--BLIND:CLIENT-->',
+  '<script>' + CLIENT_JS + '<' + '/script>'
+);
+
+/* ================================================================== *
+ * A minimal WebSocket server (RFC 6455)
+ * ================================================================== */
+
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+const OP_CONT = 0x0;
+const OP_TEXT = 0x1;
+const OP_BINARY = 0x2;
+const OP_CLOSE = 0x8;
+const OP_PING = 0x9;
+const OP_PONG = 0xa;
+
+class WebSocket extends EventEmitter {
+  constructor(socket) {
+    super();
+    this.socket = socket;
+    this.readyState = WebSocket.OPEN;
+    this._buffer = Buffer.alloc(0);
+    this._fragments = [];
+    this._fragmentOpcode = 0;
+    this._fragmentBytes = 0;
+    this._finished = false;
+
+    socket.setNoDelay(true);
+    socket.setTimeout(0);
+    socket.on('data', (chunk) => this._onData(chunk));
+    socket.on('error', () => this._finish());
+    socket.on('close', () => this._finish());
+    socket.on('end', () => this._finish());
+  }
+
+  _finish() {
+    if (this._finished) return;
+    this._finished = true;
+    this.readyState = WebSocket.CLOSED;
+    this.emit('close');
+  }
+
+  _onData(chunk) {
+    this._buffer = this._buffer.length ? Buffer.concat([this._buffer, chunk]) : chunk;
+
+    for (;;) {
+      const buf = this._buffer;
+      if (buf.length < 2) return;
+
+      const first = buf[0];
+      const second = buf[1];
+      const fin = (first & 0x80) !== 0;
+      const opcode = first & 0x0f;
+      const masked = (second & 0x80) !== 0;
+      let length = second & 0x7f;
+      let offset = 2;
+
+      if (length === 126) {
+        if (buf.length < 4) return;
+        length = buf.readUInt16BE(2);
+        offset = 4;
+      } else if (length === 127) {
+        if (buf.length < 10) return;
+        const big = buf.readBigUInt64BE(2);
+        if (big > BigInt(MAX_FRAME_BYTES)) {
+          this.close(1009, 'message too big');
+          return;
+        }
+        length = Number(big);
+        offset = 10;
+      }
+
+      // A client frame must always be masked.
+      if (!masked) {
+        this.close(1002, 'unmasked frame');
+        return;
+      }
+      if (buf.length < offset + 4 + length) return;
+
+      const mask = buf.subarray(offset, offset + 4);
+      offset += 4;
+      const payload = Buffer.allocUnsafe(length);
+      for (let i = 0; i < length; i++) payload[i] = buf[offset + i] ^ mask[i & 3];
+
+      this._buffer = buf.subarray(offset + length);
+      this._onFrame(opcode, fin, payload);
+      if (this.readyState !== WebSocket.OPEN) return;
+    }
+  }
+
+  _onFrame(opcode, fin, payload) {
+    if (opcode === OP_CLOSE) {
+      this.close(1000, '');
+      return;
+    }
+    if (opcode === OP_PING) {
+      this._raw(OP_PONG, payload);
+      return;
+    }
+    if (opcode === OP_PONG) {
+      this.emit('pong');
+      return;
+    }
+    if (opcode === OP_BINARY) {
+      this.close(1003, 'text only');
+      return;
+    }
+
+    if (opcode === OP_TEXT) {
+      this._fragments = [payload];
+      this._fragmentOpcode = OP_TEXT;
+      this._fragmentBytes = payload.length;
+    } else if (opcode === OP_CONT) {
+      if (!this._fragmentOpcode) {
+        this.close(1002, 'unexpected continuation');
+        return;
+      }
+      this._fragments.push(payload);
+      this._fragmentBytes += payload.length;
+    } else {
+      this.close(1002, 'unknown opcode');
+      return;
+    }
+
+    if (this._fragmentBytes > MAX_FRAME_BYTES) {
+      this.close(1009, 'message too big');
+      return;
+    }
+    if (!fin) return;
+
+    const text = Buffer.concat(this._fragments).toString('utf8');
+    this._fragments = [];
+    this._fragmentOpcode = 0;
+    this._fragmentBytes = 0;
+    this.emit('message', text);
+  }
+
+  _raw(opcode, payload) {
+    const length = payload.length;
+    let header;
+
+    if (length < 126) {
+      header = Buffer.allocUnsafe(2);
+      header[0] = 0x80 | opcode;
+      header[1] = length;
+    } else if (length < 65536) {
+      header = Buffer.allocUnsafe(4);
+      header[0] = 0x80 | opcode;
+      header[1] = 126;
+      header.writeUInt16BE(length, 2);
+    } else {
+      header = Buffer.allocUnsafe(10);
+      header[0] = 0x80 | opcode;
+      header[1] = 127;
+      header.writeBigUInt64BE(BigInt(length), 2);
+    }
+
+    try {
+      this.socket.write(Buffer.concat([header, payload]));
+    } catch {
+      this._finish();
+    }
+  }
+
+  send(text) {
+    if (this.readyState !== WebSocket.OPEN) return;
+    this._raw(OP_TEXT, Buffer.from(String(text), 'utf8'));
+  }
+
+  ping() {
+    if (this.readyState !== WebSocket.OPEN) return;
+    this._raw(OP_PING, Buffer.alloc(0));
+  }
+
+  close(code = 1000, reason = '') {
+    if (this.readyState !== WebSocket.OPEN) {
+      this.socket.destroy();
+      return;
+    }
+    const body = Buffer.allocUnsafe(2 + Buffer.byteLength(reason));
+    body.writeUInt16BE(code, 0);
+    body.write(reason, 2);
+    this._raw(OP_CLOSE, body);
+    this.readyState = WebSocket.CLOSING;
+    this.socket.end();
+    const timer = setTimeout(() => this.socket.destroy(), 400);
+    if (timer.unref) timer.unref();
+  }
+
+  terminate() {
+    this.socket.destroy();
+  }
+}
+
+WebSocket.OPEN = 1;
+WebSocket.CLOSING = 2;
+WebSocket.CLOSED = 3;
+
+/* ================================================================== *
+ * Anonymous identity, blocks and reports
+ * ================================================================== */
+
+/** deviceId -> Set of deviceIds it never wants to meet again (mutual in effect) */
+const blocks = new Map();
+/** most recent reports, newest last */
+const reports = [];
+
+let dataWarned = false;
+function warnDataOnce(message) {
+  if (dataWarned) return;
+  dataWarned = true;
+  console.warn(`[blind] ${message} - continuing in memory only`);
+}
+
+function loadBlocks() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(BLOCK_FILE, 'utf8'));
+    for (const [id, list] of Object.entries(parsed)) {
+      if (!Array.isArray(list)) continue;
+      blocks.set(id, new Set(list.filter((v) => typeof v === 'string')));
+    }
+    console.log(`[blind] loaded ${blocks.size} blocked device(s)`);
+  } catch (err) {
+    if (err.code !== 'ENOENT') warnDataOnce(`could not read ${BLOCK_FILE}`);
+  }
+}
+
+function saveBlocks() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const out = {};
+    for (const [id, set] of blocks) out[id] = [...set];
+    fs.writeFileSync(BLOCK_FILE, JSON.stringify(out, null, 0));
+  } catch {
+    warnDataOnce(`could not write ${BLOCK_FILE}`);
+  }
+}
+
+function addBlock(a, b) {
+  if (!a || !b || a === b) return;
+  if (!blocks.has(a)) blocks.set(a, new Set());
+  blocks.get(a).add(b);
+  saveBlocks();
+}
+
+function isBlockedBetween(a, b) {
+  if (!a || !b || a === b) return false;
+  return Boolean(blocks.get(a)?.has(b) || blocks.get(b)?.has(a));
+}
+
+function recordReport(entry) {
+  reports.push(entry);
+  if (reports.length > MAX_REPORTS_IN_MEMORY) reports.shift();
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.appendFileSync(REPORT_FILE, JSON.stringify(entry) + '\n');
+  } catch {
+    warnDataOnce(`could not write ${REPORT_FILE}`);
+  }
+}
+
+/** Device ids arrive from the browser; anything unexpected becomes a fresh id. */
+function sanitizeDeviceId(value) {
+  if (typeof value === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(value)) return value;
+  return crypto.randomUUID();
+}
+
+/* ================================================================== *
+ * Pairing state (in memory only)
+ * ================================================================== */
+
+/** @type {Map<WebSocket, Client>} */
+const clients = new Map();
+/** @type {Client[]} FIFO of people waiting to be paired */
+const waiting = [];
+/** @type {Map<string, Room>} */
+const rooms = new Map();
+
+function makeClient(ws, deviceId) {
+  return {
+    ws,
+    deviceId,
+    alive: true,
+    room: null,
+    peer: null,
+    joinedAt: Date.now(),
+    bucket: { tokens: RATE_MAX_MESSAGES, ts: Date.now() },
+  };
+}
+
+function send(client, payload) {
+  if (!client || client.ws.readyState !== WebSocket.OPEN) return;
+  try {
+    client.ws.send(JSON.stringify(payload));
+  } catch {
+    /* socket died mid-send; the close handler cleans up */
+  }
+}
+
+function waitingCount() {
+  return waiting.filter((c) => !c.room && c.ws.readyState === WebSocket.OPEN).length;
+}
+
+function broadcastStats() {
+  const count = waitingCount();
+  for (const client of clients.values()) {
+    if (!client.room) send(client, { type: 'stats', waiting: count });
+  }
+}
+
+function removeFromWaiting(client) {
+  const i = waiting.indexOf(client);
+  if (i !== -1) waiting.splice(i, 1);
+}
+
+function enqueue(client) {
+  if (client.room) leaveRoom(client, 'left');
+  removeFromWaiting(client);
+  waiting.push(client);
+  send(client, { type: 'queued', waiting: waitingCount() });
+  broadcastStats();
+  matchWaiting();
+}
+
+/** Two people may meet unless one of them blocked the other. */
+function compatible(a, b) {
+  return a !== b && !isBlockedBetween(a.deviceId, b.deviceId);
+}
+
+function matchWaiting() {
+  // Drop anyone who left or was already paired while sitting in the queue.
+  for (let i = waiting.length - 1; i >= 0; i--) {
+    const c = waiting[i];
+    if (c.room || c.ws.readyState !== WebSocket.OPEN) waiting.splice(i, 1);
+  }
+
+  for (;;) {
+    let first = -1;
+    let second = -1;
+
+    outer: for (let i = 0; i < waiting.length; i++) {
+      for (let j = i + 1; j < waiting.length; j++) {
+        if (compatible(waiting[i], waiting[j])) {
+          first = i;
+          second = j;
+          break outer;
+        }
+      }
+    }
+
+    if (first === -1) return;
+
+    const b = waiting.splice(second, 1)[0];
+    const a = waiting.splice(first, 1)[0];
+    createRoom(a, b);
+  }
+}
+
+function createRoom(a, b) {
+  const room = {
+    id: crypto.randomUUID(),
+    startedAt: Date.now(),
+    members: [a, b],
+  };
+  rooms.set(room.id, room);
+  a.room = room;
+  b.room = room;
+  a.peer = b;
+  b.peer = a;
+
+  send(a, { type: 'matched', roomId: room.id, startedAt: room.startedAt });
+  send(b, { type: 'matched', roomId: room.id, startedAt: room.startedAt });
+  broadcastStats();
+}
+
+/**
+ * Take a client out of its room and tell the other person why.
+ * reason: 'left' (socket closed) | 'next' (chose someone else) | 'end' (chat closed)
+ */
+function leaveRoom(client, reason) {
+  const room = client.room;
+  if (!room) return;
+
+  const peer = client.peer;
+  client.room = null;
+  client.peer = null;
+  room.members = room.members.filter((m) => m !== client);
+
+  if (peer && peer.room === room) {
+    peer.room = null;
+    peer.peer = null;
+    room.members = room.members.filter((m) => m !== peer);
+    send(peer, { type: 'peer-left', reason });
+  }
+
+  if (room.members.length === 0) rooms.delete(room.id);
+  broadcastStats();
+}
+
+function allowMessage(client) {
+  const now = Date.now();
+  const b = client.bucket;
+  b.tokens = Math.min(
+    RATE_MAX_MESSAGES,
+    b.tokens + ((now - b.ts) / RATE_WINDOW_MS) * RATE_MAX_MESSAGES
+  );
+  b.ts = now;
+  if (b.tokens < 1) return false;
+  b.tokens -= 1;
+  return true;
+}
+
+/* ================================================================== *
+ * One connection = one anonymous person
+ * ================================================================== */
+
+function onConnection(ws, url) {
+  let deviceId;
+  try {
+    deviceId = sanitizeDeviceId(url.searchParams.get('d'));
+  } catch {
+    deviceId = sanitizeDeviceId(null);
+  }
+
+  const client = makeClient(ws, deviceId);
+  clients.set(ws, client);
+  send(client, { type: 'stats', waiting: waitingCount() });
+
+  ws.on('pong', () => {
+    client.alive = true;
+  });
+
+  ws.on('message', (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg.type !== 'string') return;
+
+    switch (msg.type) {
+      case 'queue': {
+        enqueue(client);
+        break;
+      }
+
+      case 'cancel': {
+        removeFromWaiting(client);
+        send(client, { type: 'idle' });
+        broadcastStats();
+        break;
+      }
+
+      case 'msg': {
+        if (!client.room) {
+          send(client, { type: 'notice', code: 'no-room' });
+          return;
+        }
+        if (!allowMessage(client)) {
+          send(client, { type: 'notice', code: 'slow-down' });
+          return;
+        }
+        const text = String(msg.text ?? '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, MAX_MESSAGE_CHARS);
+        if (!text) return;
+        send(client.peer, {
+          type: 'msg',
+          id: crypto.randomUUID(),
+          text,
+          at: Date.now(),
+        });
+        break;
+      }
+
+      case 'typing': {
+        if (client.room) send(client.peer, { type: 'typing' });
+        break;
+      }
+
+      case 'next': {
+        leaveRoom(client, 'next');
+        enqueue(client);
+        break;
+      }
+
+      case 'end': {
+        leaveRoom(client, 'end');
+        send(client, { type: 'ended', reason: 'self' });
+        break;
+      }
+
+      case 'report': {
+        if (!client.room || !client.peer) {
+          send(client, { type: 'notice', code: 'no-room' });
+          return;
+        }
+        const reason = String(msg.reason ?? '');
+        if (!REPORT_REASONS.has(reason)) {
+          send(client, { type: 'notice', code: 'bad-reason' });
+          return;
+        }
+        const room = client.room;
+        const reportedId = client.peer.deviceId;
+        recordReport({
+          id: crypto.randomUUID(),
+          at: new Date().toISOString(),
+          conversationId: room.id,
+          reason,
+          reporterId: client.deviceId,
+          reportedId,
+          sameDevice: reportedId === client.deviceId,
+        });
+        leaveRoom(client, 'end');
+        send(client, { type: 'reported' });
+        console.log(
+          `[blind] report ${reason} on conversation ${room.id.slice(0, 8)} (${reports.length} total)`
+        );
+        break;
+      }
+
+      case 'block': {
+        if (!client.room || !client.peer) {
+          send(client, { type: 'notice', code: 'no-room' });
+          return;
+        }
+        const blockedId = client.peer.deviceId;
+        const recorded = blockedId !== client.deviceId;
+        if (recorded) addBlock(client.deviceId, blockedId);
+        leaveRoom(client, 'end');
+        send(client, { type: 'blocked', recorded });
+        break;
+      }
+
+      default:
+        break;
+    }
+  });
+
+  ws.on('close', () => {
+    removeFromWaiting(client);
+    leaveRoom(client, 'left');
+    clients.delete(ws);
+    broadcastStats();
+  });
+}
+
+/* ================================================================== *
+ * HTTP server
+ * ================================================================== */
+
+const server = http.createServer((req, res) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { allow: 'GET, HEAD' });
+    res.end('Method not allowed');
+    return;
+  }
+
+  let pathname;
+  try {
+    pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+  } catch {
+    res.writeHead(400);
+    res.end('Bad request');
+    return;
+  }
+
+  if (pathname === '/health') {
+    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('ok');
+    return;
+  }
+
+  if (pathname === '/favicon.ico') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname !== '/' && pathname !== '/index.html') {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('Not found');
+    return;
+  }
+
+  const body = Buffer.from(PAGE, 'utf8');
+  res.writeHead(200, {
+    'content-type': 'text/html; charset=utf-8',
+    'content-length': body.length,
+    'cache-control': 'no-cache',
+    'x-content-type-options': 'nosniff',
+  });
+  res.end(req.method === 'HEAD' ? undefined : body);
+});
+
+server.on('upgrade', (req, socket) => {
+  const reject = (status) => {
+    try {
+      socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    } catch {
+      /* ignore */
+    }
+    socket.destroy();
+  };
+
+  let url;
+  try {
+    url = new URL(req.url, 'http://localhost');
+  } catch {
+    return reject('400 Bad Request');
+  }
+
+  if (url.pathname !== '/ws') return reject('404 Not Found');
+
+  const key = req.headers['sec-websocket-key'];
+  const version = req.headers['sec-websocket-version'];
+  const upgrade = String(req.headers.upgrade || '').toLowerCase();
+
+  if (!key || version !== '13' || upgrade !== 'websocket') {
+    return reject('400 Bad Request');
+  }
+
+  const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\n' +
+      'Upgrade: websocket\r\n' +
+      'Connection: Upgrade\r\n' +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+  );
+
+  onConnection(new WebSocket(socket), url);
+});
+
+const heartbeat = setInterval(() => {
+  for (const [ws, client] of clients) {
+    if (client.alive === false) {
+      ws.terminate();
+      continue;
+    }
+    client.alive = false;
+    ws.ping();
+  }
+}, HEARTBEAT_MS);
+
+if (heartbeat.unref) heartbeat.unref();
+
+/* ================================================================== *
+ * Start
+ * ================================================================== */
+
+loadBlocks();
+
+server.listen(PORT, HOST, () => {
+  console.log(`BLIND is running on http://localhost:${PORT}`);
+});
+
+function shutdown() {
+  clearInterval(heartbeat);
+  for (const ws of clients.keys()) {
+    try {
+      ws.close(1001, 'server shutting down');
+    } catch {
+      /* ignore */
+    }
+  }
+  server.close(() => process.exit(0));
+  const timer = setTimeout(() => process.exit(0), 3000);
+  if (timer.unref) timer.unref();
+}
+
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+
+/**
+ * @typedef {Object} Client
+ * @property {WebSocket} ws
+ * @property {string} deviceId
+ * @property {boolean} alive
+ * @property {Room|null} room
+ * @property {Client|null} peer
+ * @property {number} joinedAt
+ * @property {{tokens:number, ts:number}} bucket
+ *
+ * @typedef {Object} Room
+ * @property {string} id
+ * @property {number} startedAt
+ * @property {Client[]} members
+ */
